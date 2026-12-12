@@ -945,7 +945,7 @@ def plot_mc_distribution(
     ax.axvline(strike_bps, color=color_strike, lw=2, linestyle='-', label=f'Strike ({strike_bps:.0f} bps)')
     
     # Formatting
-    ax.set_title(f"CMS Spread (10Y - 2Y) Distribution at Expiry ({T_expiry})| Method: {discount_method.title()}", 
+    ax.set_title(f"CMS Spread (10Y - 2Y) Distribution at Expiry ({T_expiry}Y) | Method: {discount_method.title()}", 
                  fontsize=13, fontweight='bold', pad=15)
     ax.set_xlabel("Realized Spread (Basis Points)", fontsize=11)
     ax.set_ylabel("Probability Density", fontsize=11)
@@ -1561,3 +1561,579 @@ def price_analytical_cms_spread(cell_data_10Y, cell_data_2Y, kappa, sigma, strik
     }
     
     return results
+
+def plot_accumulated_variance_divergence(spread_paths, analytical_sigma, T_expiry):
+    """
+    Calculates and visualizes the accumulated variance (integrated Lambda squared)
+    of the 10Y-2Y forward spread over the simulation horizon.
+    
+    Parameters:
+    - spread_paths: 2D numpy array of shape (num_paths, num_steps) from the MC engine
+    - analytical_sigma: The frozen-drift analytical spread volatility (in decimal form)
+    - T_expiry: The option expiration time in years
+    """
+    num_steps = spread_paths.shape[1]
+    time_grid = np.linspace(0, T_expiry, num_steps)
+    
+    # 1. Calculate Monte Carlo Accumulated Variance
+    # We multiply by 10000 to convert spreads to basis points, then calculate cross-sectional variance
+    mc_variance_trajectory = np.var(spread_paths * 10000, axis=0)
+    
+    # 2. Calculate Analytical Accumulated Variance
+    # Under the Bachelier frozen-drift assumption, the integrated variance grows linearly over time.
+    # Terminal variance = (sigma * 10000)^2 * T_expiry
+    terminal_analytical_var = (analytical_sigma * 10000) ** 2
+    analytical_variance_trajectory = np.linspace(0, terminal_analytical_var, num_steps)
+    
+    # 3. Generate the Plot
+    fig, ax = plt.subplots(figsize=(11, 5), dpi=500)
+    
+    ax.plot(time_grid, mc_variance_trajectory, 
+            label='MC Realized Variance (Dynamic $\\Lambda$)', 
+            color='#185FA5', linewidth=2.5)
+    
+    ax.plot(time_grid, analytical_variance_trajectory, 
+            label='Analytical Variance (Frozen $\\Lambda$)', 
+            color='firebrick', linestyle='--', linewidth=2)
+    
+    # Formatting
+    ax.set_title('Accumulated Spread Variance: Monte Carlo vs. Analytical Approximation', 
+                 fontweight='bold', fontsize=12)
+    ax.set_xlabel('Simulation Time (Years)', fontsize=11)
+    ax.set_ylabel('Accumulated Variance (bps$^2$)', fontsize=11)
+    
+    # Shade the "Dynamic Convexity Gap"
+    ax.fill_between(time_grid, analytical_variance_trajectory, mc_variance_trajectory, 
+                    color='gray', alpha=0.15, label='Unpriced Tail Variance')
+    
+    ax.legend(loc='upper left', fontsize=10)
+    ax.grid(True, linestyle='--', alpha=0.4)
+    plt.tight_layout()
+    plt.savefig('accumulated_variance.pdf', dpi=500)
+    
+    return fig, ax
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+def compute_cms_term_structures(
+    expiries: list[str],
+    detailed_results: dict,
+    kappa: np.ndarray,
+    sigma: np.ndarray,
+    P_0_func,
+    f_0_func,
+    strike_rate: float = 0.0050,
+    num_paths: int = 100_000,
+    steps_per_year: int = 100,
+    discount_method: str = "trapezoidal",
+    seed: int = 42,
+) -> dict:
+    """
+    Computes option premiums, model convexity gaps, and expected 10Y-2Y
+    forward spreads across expiries for both analytical and HJM MC models.
+    """
+    bps_scale = 10_000.0
+    t_alphas = []
+    ana_option_bps, mc_option_bps, mc_se_bps, option_gap_bps = [], [], [], []
+    ana_spread_bps, mc_spread_bps = [], []
+
+    for exp_lbl in expiries:
+        cell_10y = detailed_results[(exp_lbl, "10YR")]
+        cell_2y = detailed_results[(exp_lbl, "2YR")]
+        t_expiry = float(cell_10y["T_alpha"])
+        total_steps = int(np.ceil(t_expiry * steps_per_year))
+
+        ana_res = price_analytical_cms_spread(
+            cell_data_10Y=cell_10y,
+            cell_data_2Y=cell_2y,
+            kappa=kappa,
+            sigma=sigma,
+            strike=strike_rate,
+            option_type="call",
+        )
+        ana_pv = float(ana_res["PV"] * bps_scale)
+        ana_exp_spread = float(ana_res["mu_spread"] * bps_scale)
+
+        mc_price, mc_std_err, raw_mc_spreads = run_hjm_mc(
+            kappa=kappa,
+            sigma=sigma,
+            T_expiry=t_expiry,
+            T_10Y_cashflows=cell_10y["T_coupons"],
+            tau_10Y=cell_10y["tau_coupons"],
+            T_2Y_cashflows=cell_2y["T_coupons"],
+            tau_2Y=cell_2y["tau_coupons"],
+            P_0_func=P_0_func,
+            f_0_func=f_0_func,
+            strike=strike_rate,
+            num_paths=num_paths,
+            num_steps=total_steps,
+            discount_method=discount_method,
+            seed=seed,
+        )
+        mc_pv = float(mc_price * bps_scale)
+        mc_se = float(mc_std_err * bps_scale)
+        mc_exp_spread = float(np.mean(raw_mc_spreads) * bps_scale)
+
+        t_alphas.append(t_expiry)
+        ana_option_bps.append(ana_pv)
+        mc_option_bps.append(mc_pv)
+        mc_se_bps.append(mc_se)
+        option_gap_bps.append(mc_pv - ana_pv)
+        ana_spread_bps.append(ana_exp_spread)
+        mc_spread_bps.append(mc_exp_spread)
+
+    return {
+        "expiries": expiries,
+        "t_alphas": np.asarray(t_alphas),
+        "strike_bps": strike_rate * bps_scale,
+        "ana_option_bps": np.asarray(ana_option_bps),
+        "mc_option_bps": np.asarray(mc_option_bps),
+        "mc_se_bps": np.asarray(mc_se_bps),
+        "option_gap_bps": np.asarray(option_gap_bps),
+        "ana_spread_bps": np.asarray(ana_spread_bps),
+        "mc_spread_bps": np.asarray(mc_spread_bps),
+    }
+
+def plot_cms_joint_term_structures(
+    data: dict,
+    output_path: str = "cms_joint_term_structures.pdf",
+) -> None:
+    """
+    Plots option premiums (2), model spread/gap (1), and expected forward
+    spread (1) on a shared maturity axis.
+    """
+    t_vals = data["t_alphas"]
+    strike_bps = data["strike_bps"]
+    ana_opt = data["ana_option_bps"]
+    mc_opt = data["mc_option_bps"]
+    mc_se = data["mc_se_bps"]
+    gap_opt = data["option_gap_bps"]
+    ana_spr = data["ana_spread_bps"]
+    mc_spr = data["mc_spread_bps"]
+
+    fig, (ax_prem, ax_gap, ax_spr) = plt.subplots(
+        3,
+        1,
+        figsize=(9, 8.5),
+        gridspec_kw={"height_ratios": [2, 1, 1]},
+        sharex=True,
+        dpi=500,
+    )
+    fig.suptitle(
+        f"10Y-2Y CMS Spread Term Structures (Strike = {strike_bps:.0f} bps)",
+        fontsize=13,
+        fontweight="bold",
+        y=0.99,
+    )
+
+    # Top (2): Term structure of option premium
+    ax_prem.plot(
+        t_vals, ana_opt, marker="s", markersize=5.5, linestyle="--",
+        color="#B22222", linewidth=2, label="Analytical (Bachelier)",
+    )
+    ax_prem.errorbar(
+        t_vals, mc_opt, yerr=1.96 * mc_se, marker="o", markersize=5.5,
+        linestyle="-", color="#185FA5", linewidth=2, capsize=3.5,
+        label="Monte Carlo (95% CI)",
+    )
+    ax_prem.fill_between(
+        t_vals, ana_opt, mc_opt, color="grey", alpha=0.14,
+        label="Convexity Gap",
+    )
+    ax_prem.set_ylabel("Premium (bps)", fontsize=10.5)
+    ax_prem.set_title("Option Premium Term Structure", fontsize=11)
+    ax_prem.legend(loc="upper left", fontsize=9.5, frameon=True, facecolor="white", edgecolor="none")
+
+    # Middle (1): Spread / gap between the two models (MC - Analytical)
+    bar_colors = ["#185FA5" if g >= 0 else "#B22222" for g in gap_opt]
+    ax_gap.bar(
+        t_vals, gap_opt, width=0.42, color=bar_colors, alpha=0.8,
+        edgecolor="black", linewidth=0.5, label="Model Gap (MC - Analytical)",
+    )
+    ax_gap.axhline(0, color="black", linestyle="-", linewidth=1.1)
+    ax_gap.set_ylabel("Gap (bps)", fontsize=10.5)
+    ax_gap.set_title("Model Spread / Convexity Gap (MC - Analytical)", fontsize=11)
+    ax_gap.legend(loc="upper left", fontsize=9.5, frameon=True, facecolor="white", edgecolor="none")
+
+    # Bottom (1): Expected forward spread
+    ax_spr.plot(
+        t_vals, ana_spr, marker="s", markersize=5.5, linestyle="--",
+        color="#B22222", linewidth=2, label="Analytical Expected Spread",
+    )
+    ax_spr.plot(
+        t_vals, mc_spr, marker="o", markersize=5.5, linestyle="-",
+        color="#185FA5", linewidth=2, label="MC Expected Spread",
+    )
+    ax_spr.set_xlabel(r"Option Expiry $T_{\alpha}$ (Years)", fontsize=11)
+    ax_spr.set_ylabel("Spread (bps)", fontsize=10.5)
+    ax_spr.set_title("Expected 10Y-2Y Forward Spread", fontsize=11)
+    ax_spr.legend(loc="lower right", fontsize=9.5, frameon=True, facecolor="white", edgecolor="none")
+
+    for ax in (ax_prem, ax_gap, ax_spr):
+        ax.grid(True, alpha=0.3, linestyle="--")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=500, bbox_inches="tight")
+    plt.show()
+
+def plot_cms_joint_term_structures(
+    data: dict,
+    output_path: str = "cms_joint_term_structures.pdf",
+) -> None:
+    """
+    Plots option premiums (2), model spread/gap (1), and expected forward
+    spread (1) on a shared maturity axis.
+    """
+    t_vals = data["t_alphas"]
+    strike_bps = data["strike_bps"]
+    ana_opt = data["ana_option_bps"]
+    mc_opt = data["mc_option_bps"]
+    mc_se = data["mc_se_bps"]
+    gap_opt = data["option_gap_bps"]
+    ana_spr = data["ana_spread_bps"]
+    mc_spr = data["mc_spread_bps"]
+
+    fig, (ax_prem, ax_gap, ax_spr) = plt.subplots(
+        3,
+        1,
+        figsize=(9, 8.5),
+        gridspec_kw={"height_ratios": [2, 1, 1]},
+        sharex=True,
+        dpi=500,
+    )
+    fig.suptitle(
+        f"10Y-2Y CMS Spread Term Structures (Strike = {strike_bps:.0f} bps)",
+        fontsize=13,
+        fontweight="bold",
+        y=0.99,
+    )
+
+    # Top (2): Term structure of option premium
+    ax_prem.plot(
+        t_vals, ana_opt, marker="s", markersize=5.5, linestyle="--",
+        color="#B22222", linewidth=2, label="Analytical (Bachelier)",
+    )
+    ax_prem.errorbar(
+        t_vals, mc_opt, yerr=1.96 * mc_se, marker="o", markersize=5.5,
+        linestyle="-", color="#185FA5", linewidth=2, capsize=3.5,
+        label="Monte Carlo (95% CI)",
+    )
+    ax_prem.fill_between(
+        t_vals, ana_opt, mc_opt, color="grey", alpha=0.14,
+        label="Convexity Gap",
+    )
+    ax_prem.set_ylabel("Premium (bps)", fontsize=10.5)
+    ax_prem.set_title("Option Premium Term Structure", fontsize=11)
+    ax_prem.legend(loc="upper left", fontsize=9.5, frameon=True, facecolor="white", edgecolor="none")
+
+    # Middle (1): Spread / gap between the two models (MC - Analytical)
+    bar_colors = ["#185FA5" if g >= 0 else "#B22222" for g in gap_opt]
+    ax_gap.bar(
+        t_vals, gap_opt, width=0.42, color=bar_colors, alpha=0.8,
+        edgecolor="black", linewidth=0.5, label="Model Gap (MC - Analytical)",
+    )
+    ax_gap.axhline(0, color="black", linestyle="-", linewidth=1.1)
+    ax_gap.set_ylabel("Gap (bps)", fontsize=10.5)
+    ax_gap.set_title("Model Spread / Convexity Gap (MC - Analytical)", fontsize=11)
+    ax_gap.legend(loc="upper left", fontsize=9.5, frameon=True, facecolor="white", edgecolor="none")
+
+    # Bottom (1): Expected forward spread
+    ax_spr.plot(
+        t_vals, ana_spr, marker="s", markersize=5.5, linestyle="--",
+        color="#B22222", linewidth=2, label="Analytical Expected Spread",
+    )
+    ax_spr.plot(
+        t_vals, mc_spr, marker="o", markersize=5.5, linestyle="-",
+        color="#185FA5", linewidth=2, label="MC Expected Spread",
+    )
+    ax_spr.set_xlabel(r"Option Expiry $T_{\alpha}$ (Years)", fontsize=11)
+    ax_spr.set_ylabel("Spread (bps)", fontsize=10.5)
+    ax_spr.set_title("Expected 10Y-2Y Forward Spread", fontsize=11)
+    ax_spr.legend(loc="lower right", fontsize=9.5, frameon=True, facecolor="white", edgecolor="none")
+
+    for ax in (ax_prem, ax_gap, ax_spr):
+        ax.grid(True, alpha=0.3, linestyle="--")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=500, bbox_inches="tight")
+    plt.show()
+
+def compute_strike_profile(
+    exp_lbl: str,
+    strikes_bps: np.ndarray,
+    detailed_results: dict,
+    kappa: np.ndarray,
+    sigma: np.ndarray,
+    P_0_func,
+    f_0_func,
+    num_paths: int = 100_000,
+    steps_per_year: int = 100,
+    discount_method: str = "trapezoidal",
+    seed: int = 42,
+) -> dict:
+    """Computes analytical Bachelier and HJM Monte Carlo prices across strikes."""
+    bps_scale = 10_000.0
+    cell_10y = detailed_results[(exp_lbl, "10YR")]
+    cell_2y = detailed_results[(exp_lbl, "2YR")]
+    t_expiry = cell_10y["T_alpha"]
+    total_steps = int(np.ceil(t_expiry * steps_per_year))
+
+    atm_res = price_analytical_cms_spread(
+        cell_data_10Y=cell_10y,
+        cell_data_2Y=cell_2y,
+        kappa=kappa,
+        sigma=sigma,
+        strike=0.0,
+        option_type="call",
+    )
+    atm_strike_bps = float(atm_res["mu_spread"] * bps_scale)
+
+    ana_prices, mc_prices, mc_ses, gaps = [], [], [], []
+
+    for k_bps in strikes_bps:
+        k_dec = float(k_bps) / bps_scale
+
+        ana_pv = (
+            price_analytical_cms_spread(
+                cell_data_10Y=cell_10y,
+                cell_data_2Y=cell_2y,
+                kappa=kappa,
+                sigma=sigma,
+                strike=k_dec,
+                option_type="call",
+            )["PV"]
+            * bps_scale
+        )
+
+        mc_pv_dec, mc_se_dec, _ = run_hjm_mc(
+            kappa=kappa,
+            sigma=sigma,
+            T_expiry=t_expiry,
+            T_10Y_cashflows=cell_10y["T_coupons"],
+            tau_10Y=cell_10y["tau_coupons"],
+            T_2Y_cashflows=cell_2y["T_coupons"],
+            tau_2Y=cell_2y["tau_coupons"],
+            P_0_func=P_0_func,
+            f_0_func=f_0_func,
+            strike=k_dec,
+            num_paths=num_paths,
+            num_steps=total_steps,
+            discount_method=discount_method,
+            seed=seed,
+        )
+        mc_pv = float(mc_pv_dec * bps_scale)
+        mc_se = float(mc_se_dec * bps_scale)
+
+        ana_prices.append(ana_pv)
+        mc_prices.append(mc_pv)
+        mc_ses.append(mc_se)
+        gaps.append(mc_pv - ana_pv)
+
+    return {
+        "exp_lbl": exp_lbl,
+        "strikes_bps": np.asarray(strikes_bps, dtype=float),
+        "ana_prices": np.asarray(ana_prices),
+        "mc_prices": np.asarray(mc_prices),
+        "mc_ses": np.asarray(mc_ses),
+        "gaps": np.asarray(gaps),
+        "atm_strike_bps": atm_strike_bps,
+    }
+
+
+def plot_strike_profile(profile: dict, output_path: str = "cms_strike_profile_fattails.pdf") -> None:
+    """Plots option premiums with 95% MC error bars and the convexity gap."""
+    k_vals = profile["strikes_bps"]
+    ana_prices = profile["ana_prices"]
+    mc_prices = profile["mc_prices"]
+    mc_ses = profile["mc_ses"]
+    gaps = profile["gaps"]
+    atm_bps = profile["atm_strike_bps"]
+    exp_lbl = profile["exp_lbl"]
+
+    fig, (ax1, ax2) = plt.subplots(
+        2, 1, figsize=(11, 7), gridspec_kw={"height_ratios": [3, 1.2]}, sharex=True, dpi=300
+    )
+    fig.suptitle(
+        f"CMS Spread Call Option Premium vs. Strike Price (Expiry = {exp_lbl})",
+        fontsize=14,
+        fontweight="bold",
+    )
+
+    ax1.plot(
+        k_vals, ana_prices, marker="s", markersize=6, linestyle="--",
+        color="firebrick", linewidth=2, label="Analytical (Bachelier)",
+    )
+    ax1.errorbar(
+        k_vals, mc_prices, yerr=1.96 * mc_ses, marker="o", markersize=6,
+        linestyle="-", color="steelblue", linewidth=2, capsize=4,
+        label="Monte Carlo (Trapezoidal, 95% CI)",
+    )
+    ax1.fill_between(
+        k_vals, ana_prices, mc_prices, color="grey", alpha=0.15,
+        label="Convexity / Fat Tail Gap",
+    )
+    ax1.axvline(
+        atm_bps, color="black", linestyle=":", linewidth=2,
+        label=f"ATM Forward Spread ({atm_bps:.1f} bps)",
+    )
+    ax1.set_ylabel("Option Premium (bps)", fontsize=11)
+    ax1.grid(True, linestyle="--", alpha=0.5)
+    ax1.legend(loc="lower left", fontsize=10)
+
+    bar_colors = ["steelblue" if g > 0 else "firebrick" for g in gaps]
+    ax2.bar(k_vals, gaps, width=6.0, color=bar_colors, alpha=0.8, edgecolor="black", linewidth=0.5)
+    ax2.axhline(0, color="black", linestyle="-", linewidth=1)
+    ax2.axvline(atm_bps, color="black", linestyle=":", linewidth=2)
+    ax2.set_xlabel("Strike Price (bps)", fontsize=11)
+    ax2.set_ylabel("Gap (bps)", fontsize=11)
+    ax2.grid(True, linestyle="--", alpha=0.5)
+
+    plt.tight_layout()
+    plt.savefig(output_path, bbox_inches="tight")
+    plt.show()
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+def compute_cms_pricing_matrix(
+    expiries: list[str],
+    strikes_bps: list[int | float] | np.ndarray,
+    detailed_results: dict,
+    kappa: np.ndarray,
+    sigma: np.ndarray,
+    P_0_func,
+    f_0_func,
+    num_paths: int = 100_000,
+    steps_per_year: int = 100,
+    discount_method: str = "trapezoidal",
+    seed: int = 42,
+    verbose: bool = True,
+) -> tuple[np.ndarray, list[int]]:
+    """
+    Computes a (strikes x expiries) matrix of Monte Carlo premiums (in bps)
+    for 10Y-2Y CMS spread call options.
+    """
+    bps_scale = 10_000.0
+    strikes_arr = np.asarray(strikes_bps, dtype=float)
+    mc_matrix = np.zeros((len(strikes_arr), len(expiries)), dtype=float)
+    t_alphas: list[int] = []
+
+    if verbose:
+        print("Generating Master Pricing Matrix (Monte Carlo Premiums in bps)...\n")
+
+    for j, exp_lbl in enumerate(expiries):
+        cell_10y = detailed_results[(exp_lbl, "10YR")]
+        cell_2y = detailed_results[(exp_lbl, "2YR")]
+
+        t_expiry = float(cell_10y["T_alpha"])
+        t_alphas.append(int(round(t_expiry)))
+        total_steps = int(np.ceil(t_expiry * steps_per_year))
+
+        if verbose:
+            print(f"--- Computing Expiry: {exp_lbl} ---")
+
+        for i, k_bps in enumerate(strikes_arr):
+            k_decimal = float(k_bps) / bps_scale
+            mc_price_dec, _, _ = run_hjm_mc(
+                kappa=kappa,
+                sigma=sigma,
+                T_expiry=t_expiry,
+                T_10Y_cashflows=cell_10y["T_coupons"],
+                tau_10Y=cell_10y["tau_coupons"],
+                T_2Y_cashflows=cell_2y["T_coupons"],
+                tau_2Y=cell_2y["tau_coupons"],
+                P_0_func=P_0_func,
+                f_0_func=f_0_func,
+                strike=k_decimal,
+                num_paths=num_paths,
+                num_steps=total_steps,
+                discount_method=discount_method,
+                seed=seed,
+            )
+            mc_pv_bps = float(mc_price_dec * bps_scale)
+            mc_matrix[i, j] = mc_pv_bps
+
+            if verbose:
+                print(f"Strike: {k_bps:>5.1f} bps | PV: {mc_pv_bps:>6.2f} bps")
+
+        if verbose:
+            print("")
+
+    return mc_matrix, t_alphas
+
+
+def plot_cms_pricing_heatmap(
+    mc_matrix: np.ndarray,
+    strikes_bps: list[int | float] | np.ndarray,
+    t_alphas: list[int],
+    output_path: str = "cms_pricing_heatmap.pdf",
+) -> None:
+    """Renders an annotated heatmap of the CMS spread call option pricing matrix."""
+    fig, ax = plt.subplots(figsize=(9, 6), dpi=500)
+
+    cax = ax.imshow(mc_matrix, cmap="Blues", aspect="auto")
+    cbar = fig.colorbar(cax, ax=ax)
+    cbar.set_label("Option Premium (bps)", rotation=270, labelpad=15, fontsize=11)
+
+    ax.set_xticks(np.arange(len(t_alphas)))
+    ax.set_yticks(np.arange(len(strikes_bps)))
+    ax.set_xticklabels([f"{t}Y" for t in t_alphas])
+    ax.set_yticklabels([f"{int(k)}" if float(k).is_integer() else f"{k:g}" for k in strikes_bps])
+
+    ax.set_xlabel(r"Option Expiry $T_{\alpha}$ (Years)", fontsize=11)
+    ax.set_ylabel("Strike Price (bps)", fontsize=11)
+    ax.set_title("Pricing Matrix: 10Y-2Y CMS Spread Call Options", fontsize=13, fontweight="bold", pad=15)
+    ax.grid(False)
+
+    threshold = 0.5 * float(np.max(mc_matrix))
+    for i in range(mc_matrix.shape[0]):
+        for j in range(mc_matrix.shape[1]):
+            cell_val = mc_matrix[i, j]
+            text_color = "white" if cell_val > threshold else "black"
+            ax.text(j, i, f"{cell_val:.2f}", ha="center", va="center", color=text_color, fontsize=9.5)
+
+    plt.tight_layout()
+    plt.savefig(output_path, bbox_inches="tight", dpi=500)
+    plt.show()
+
+
+def format_pricing_matrix_latex(
+    mc_matrix: np.ndarray,
+    strikes_bps: list[int | float] | np.ndarray,
+    t_alphas: list[int],
+) -> str:
+    """Formats the pricing matrix as a booktabs LaTeX table."""
+    col_format = "l " + " ".join(["r"] * len(t_alphas))
+    header_cols = [r"\textbf{Strike}"] + [rf"\textbf{{{t} Year}}" for t in t_alphas]
+
+    lines = [
+        r"\begin{table}[h!]",
+        r"\centering",
+        r"\renewcommand{\arraystretch}{1.3}",
+        rf"\begin{{tabular}}{{{col_format}}}",
+        r"\toprule",
+        " & ".join(header_cols) + r" \\",
+        r"\midrule",
+    ]
+
+    for i, k_bps in enumerate(strikes_bps):
+        strike_label = f"{int(k_bps)} bps" if float(k_bps).is_integer() else f"{k_bps:g} bps"
+        row_vals = " & ".join(f"{mc_matrix[i, j]:.2f}" for j in range(mc_matrix.shape[1]))
+        lines.append(f"{strike_label} & {row_vals} \\\\")
+
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\caption{Master pricing matrix detailing Monte Carlo expected premiums (in bps) for a 10Y-2Y CMS spread call option across the primary term structure and strike spectrum.}",
+        r"\label{tab:master_pricing_matrix}",
+        r"\end{table}",
+    ])
+
+    return "\n".join(lines)
