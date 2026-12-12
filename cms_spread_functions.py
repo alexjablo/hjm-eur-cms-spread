@@ -2137,3 +2137,259 @@ def format_pricing_matrix_latex(
     ])
 
     return "\n".join(lines)
+
+from typing import Any
+import numpy as np
+
+
+def print_analytical_cms_diagnostic(
+    detailed_results: dict[tuple[str, str], dict[str, Any]],
+    params_equal: np.ndarray,
+    expiry_label: str = "2YR",
+    strike_rate: float = 0.0050,
+    option_type: str = "call",
+    bps_scale: float = 10_000.0,
+) -> dict[str, Any]:
+    """Runs and prints Bachelier analytical CMS spread diagnostics for one contract."""
+    kappa_calib = np.asarray(params_equal[0:3], dtype=float)
+    sigma_calib = np.asarray(params_equal[3:6], dtype=float)
+
+    cell_10y = detailed_results[(expiry_label, "10YR")]
+    cell_2y = detailed_results[(expiry_label, "2YR")]
+
+    results = price_analytical_cms_spread(
+        cell_data_10Y=cell_10y,
+        cell_data_2Y=cell_2y,
+        kappa=kappa_calib,
+        sigma=sigma_calib,
+        strike=strike_rate,
+        option_type=option_type,
+    )
+
+    sep = "=" * 60
+    dash = "-" * 60
+
+    print(sep)
+    print(f"THEORETICAL CMS SPREAD PRICING (BACHELIER {option_type.upper()})")
+    print(sep)
+    print(f"Option Expiry         : {expiry_label} ({cell_10y['T_alpha']:.4f} Years)")
+    print(f"Strike Rate (K)       : {strike_rate * bps_scale:.1f} bps")
+    print(dash)
+    print(f"Initial 10Y Forward   : {results['S_10_initial'] * bps_scale:.2f} bps")
+    print(f"10Y Convexity Adj     : {results['CA_10'] * bps_scale:+.2f} bps")
+    print(f"Initial 2Y Forward    : {results['S_2_initial'] * bps_scale:.2f} bps")
+    print(f"2Y Convexity Adj      : {results['CA_2'] * bps_scale:+.2f} bps")
+    print(dash)
+    print(f"Expected Spread (mu)  : {results['mu_spread'] * bps_scale:.2f} bps")
+    print(f"Spread Volatility (s) : {results['sigma_spread'] * bps_scale:.2f} bps")
+    print(f"Discount Factor P(0,T): {results['D_alpha']:.6f}")
+    print(sep)
+    print(f"ANALYTICAL PV         : {results['PV'] * bps_scale:.4f} bps")
+    print(sep)
+
+    return results
+
+
+from typing import Any
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+def run_cms_variance_diagnostic(
+    detailed_results: dict[tuple[str, str], dict[str, Any]],
+    params_equal: np.ndarray,
+    P_0_func,
+    f_0_func,
+    t_expiry: float = 10.0,
+    strike_rate: float = 0.0050,
+    num_paths: int = 100_000,
+    num_steps: int = 500,
+    discount_method: str = "trapezoidal",
+    seed: int = 42,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """
+    Runs Bachelier analytical and HJM path-dependent Monte Carlo pricing for a
+    10Y-2Y CMS spread call option and extracts accumulated variance profiles.
+    """
+    bps_scale = 10_000.0
+    expiry_label = f"{int(round(t_expiry))}YR"
+
+    kappa_calib = np.asarray(params_equal[0:3], dtype=float)
+    sigma_calib = np.asarray(params_equal[3:6], dtype=float)
+
+    t_10y_cashflows = np.arange(t_expiry + 1.0, t_expiry + 11.0, 1.0)
+    tau_10y = np.full_like(t_10y_cashflows, 365.0 / 360.0, dtype=float)
+
+    t_2y_cashflows = np.arange(t_expiry + 1.0, t_expiry + 3.0, 1.0)
+    tau_2y = np.full_like(t_2y_cashflows, 365.0 / 360.0, dtype=float)
+
+    cell_10y = detailed_results[(expiry_label, "10YR")]
+    cell_2y = detailed_results[(expiry_label, "2YR")]
+
+    analytical_results = price_analytical_cms_spread(
+        cell_data_10Y=cell_10y,
+        cell_data_2Y=cell_2y,
+        kappa=kappa_calib,
+        sigma=sigma_calib,
+        strike=strike_rate,
+        option_type="call",
+    )
+
+    mc_price, mc_std_err, spread_paths = run_hjm_monte_carlo_paths(
+        kappa=kappa_calib,
+        sigma=sigma_calib,
+        T_expiry=t_expiry,
+        T_10Y_cashflows=t_10y_cashflows,
+        tau_10Y=tau_10y,
+        T_2Y_cashflows=t_2y_cashflows,
+        tau_2Y=tau_2y,
+        P_0_func=P_0_func,
+        f_0_func=f_0_func,
+        strike=strike_rate,
+        num_paths=num_paths,
+        num_steps=num_steps,
+        discount_method=discount_method,
+        seed=seed,
+    )
+
+    ana_pv_bps = float(analytical_results["PV"] * bps_scale)
+    mc_pv_bps = float(mc_price * bps_scale)
+    gap_bps = mc_pv_bps - ana_pv_bps
+
+    if verbose:
+        print(f"\n--- Pricing Results ({t_expiry:.1f}Y Expiry, {strike_rate * bps_scale:.1f} bps Strike) ---")
+        print(f"Analytical PV  : {ana_pv_bps:.2f} bps")
+        print(f"Monte Carlo PV : {mc_pv_bps:.2f} bps")
+        print(f"Convexity Gap  : {gap_bps:+.2f} bps")
+
+    return {
+        "t_expiry": float(t_expiry),
+        "expiry_label": expiry_label,
+        "strike_rate": float(strike_rate),
+        "ana_pv_bps": ana_pv_bps,
+        "mc_pv_bps": mc_pv_bps,
+        "mc_se_bps": float(mc_std_err * bps_scale),
+        "gap_bps": gap_bps,
+        "sigma_spread": float(analytical_results["sigma_spread"]),
+        "spread_paths": np.asarray(spread_paths),
+        "analytical_results": analytical_results,
+    }
+
+
+def plot_accumulated_variance(
+    spread_paths: np.ndarray,
+    analytical_sigma: float,
+    t_expiry: float,
+    output_path: str | None = None,
+) -> tuple[plt.Figure, tuple[plt.Axes, plt.Axes]]:
+    """
+    Plots empirical cross-sectional spread variance from 2D MC paths vs. linear
+    frozen-drift analytical variance (top, weight 2) and their difference (bottom, weight 1).
+    """
+    bps_scale = 10_000.0
+    paths_arr = np.asarray(spread_paths, dtype=float)
+
+    if paths_arr.ndim != 2:
+        raise ValueError(
+            "spread_paths must be a 2D array over time (e.g., shape (num_steps + 1, num_paths)) "
+            "to compute time-varying accumulated variance across [0, T_expiry]."
+        )
+
+    # Orient so axis 0 is time steps and axis 1 is paths
+    if paths_arr.shape[0] > paths_arr.shape[1]:
+        paths_arr = paths_arr.T
+
+    n_steps_pts = paths_arr.shape[0]
+    time_grid = np.linspace(0.0, t_expiry, n_steps_pts)
+
+    # True cross-sectional variance of simulated spread at each time step (in bps^2)
+    mc_acc_var = np.var(paths_arr, axis=1, ddof=1) * (bps_scale ** 2)
+
+    # Frozen-drift analytical variance scales linearly with t
+    total_ana_var_bps2 = float((analytical_sigma * bps_scale) ** 2)
+    ana_acc_var = total_ana_var_bps2 * (time_grid / max(t_expiry, 1e-12))
+
+    var_diff_bps2 = mc_acc_var - ana_acc_var
+
+    fig, (ax_top, ax_bot) = plt.subplots(
+        2,
+        1,
+        figsize=(9.5, 7.0),
+        gridspec_kw={"height_ratios": [2, 1]},
+        sharex=True,
+        dpi=300,
+    )
+    fig.suptitle(
+        f"Accumulated Spread Variance & Divergence ({t_expiry:.0f}Y Expiry)",
+        fontsize=13,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    ax_top.plot(
+        time_grid,
+        mc_acc_var,
+        color="#185FA5",
+        lw=2.0,
+        label="Monte Carlo (Markovian HJM)",
+    )
+    ax_top.plot(
+        time_grid,
+        ana_acc_var,
+        color="#B22222",
+        lw=2.0,
+        ls="--",
+        label="Analytical (Frozen-Drift)",
+    )
+    ax_top.fill_between(
+        time_grid,
+        ana_acc_var,
+        mc_acc_var,
+        color="#185FA5",
+        alpha=0.12,
+    )
+    ax_top.set_ylabel(r"Spread Variance ($\mathrm{bps}^2$)", fontsize=10.5)
+    ax_top.set_title("Spread Variance Trajectory Over Time", fontsize=11)
+    ax_top.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#e0e0e0", fontsize=9.5)
+
+    ax_bot.plot(time_grid, var_diff_bps2, color="#185FA5", lw=1.8, label="Difference (MC - Analytical)")
+    ax_bot.fill_between(
+        time_grid,
+        0.0,
+        var_diff_bps2,
+        where=(var_diff_bps2 >= 0.0),
+        color="#185FA5",
+        alpha=0.18,
+        interpolate=True,
+    )
+    ax_bot.fill_between(
+        time_grid,
+        0.0,
+        var_diff_bps2,
+        where=(var_diff_bps2 < 0.0),
+        color="#B22222",
+        alpha=0.18,
+        interpolate=True,
+    )
+    ax_bot.axhline(0.0, color="black", lw=1.0, ls="-")
+    ax_bot.set_xlabel("Time to Expiry $t$ (Years)", fontsize=10.5)
+    ax_bot.set_ylabel(r"$\Delta \mathrm{Var}$ ($\mathrm{bps}^2$)", fontsize=10.5)
+    ax_bot.set_title("Variance Difference (MC minus Analytical)", fontsize=11)
+    ax_bot.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#e0e0e0", fontsize=9.5)
+
+    for ax in (ax_top, ax_bot):
+        ax.margins(x=0)
+        ax.grid(True, linestyle="--", alpha=0.3, color="#999999")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#cccccc")
+        ax.spines["bottom"].set_color("#cccccc")
+        ax.tick_params(axis="both", labelsize=9, colors="#444444")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    if output_path:
+        plt.savefig(output_path, bbox_inches="tight", dpi=300)
+    plt.show()
+
+    return fig, (ax_top, ax_bot)
