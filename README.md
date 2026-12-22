@@ -3,14 +3,15 @@ Multi-factor Markovian Heath-Jarrow-Morton (HJM) framework for pricing CMS sprea
 
 # Repository Structure & Usage
 - `data/`: Historical €STR OIS curves, pricing-date curve, and ATM swaption implied volatility targets for calibration.
+- `plots/`: Exported figures generated during analysis and calibration.
 - `hjm_bootstrapping.py`: Curve construction and shared plot styling.
 - `hjm_calibration.py`: HJM calibration and calibration plots.
 - `hjm_mc_pricing.py`: Monte Carlo and analytical pricing.
 - `hjm_mc_diagnostic.py`: Monte Carlo diagnostics and convergence tests.
 - `CMS_SPREAD_HJM.ipynb`: Main notebook reproducing the empirical analysis, calibration, validation, and pricing results.
-- `plots/`: Exported figures generated during analysis and calibration.
 
-To reproduce the results, open and run `CMS_SPREAD_HJM.ipynb` from the repository directory. Set `savefig = True` at the start of a section to export its plots as PNG files under `plots/bootstrapping/`, `plots/calibration/`, `plots/mc_pricing/`, or `plots/mc_diagnostic/`. The initial data-preparation plot has its own setting; the introductory historical plots use the bootstrapping setting. The existing images in `plots/` are not overwritten.
+
+To reproduce the results, open and run `CMS_SPREAD_HJM.ipynb` from the repository directory. Set `savefig = True` in desired execution cells to keep high-resolution plots from each section: `plots/bootstrapping/`, `plots/calibration/`, `plots/mc_pricing/`, or `plots/mc_diagnostic/`. The initial data-preparation and historical data plots have their own, matplotlib-standard settings.
 
 # What Are We Even Pricing?
 Constant Maturity Swap (CMS) spread options are exotic interest rate derivatives whose payoff depends on the relative movement of two points on the yield curve, typically expressed as the spread between swap rates of different maturities (e.g. the 10Y–2Y or 30Y–10Y spread). Because the shape of the yield curve embeds a wide range of macro-financial information — like expectations about the path of monetary policy or the growth and inflation outlook — these instruments give investors a direct vehicle to hedge or speculate on the dynamics of the curve rather than on the level of rates alone.
